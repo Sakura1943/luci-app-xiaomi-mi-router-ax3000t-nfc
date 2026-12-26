@@ -1,0 +1,28 @@
+#!/bin/sh /etc/rc.common
+# Apply /etc/config/nfc at boot and when the wireless or nfc config changes.
+# nfc runs in the background: an I2C transfer on a stuck bus can take seconds,
+# so neither boot nor procd's trigger queue should wait for it.
+
+START=99
+USE_PROCD=1
+
+nfc_update() {
+	case "$(cat /tmp/sysinfo/board_name 2>/dev/null)" in
+	xiaomi,mi-router-ax3000t|xiaomi,mi-router-ax3000t-v2) ;;
+	*) return 0 ;;
+	esac
+	[ -x /usr/sbin/nfc ] || return 0
+	/usr/sbin/nfc update </dev/null >/dev/null 2>&1 &
+}
+
+start_service() {
+	nfc_update
+}
+
+reload_service() {
+	nfc_update
+}
+
+service_triggers() {
+	procd_add_reload_trigger wireless nfc
+}

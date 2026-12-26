@@ -1,0 +1,11 @@
+Package: luci-app-xiaomi-mi-router-ax3000t-nfc
+Version: 1.0.0-1
+Depends: libc, i2c-tools, luci-base
+Source: custom/luci-app-xiaomi-mi-router-ax3000t-nfc
+SourceName: luci-app-xiaomi-mi-router-ax3000t-nfc
+License: MIT
+Section: luci
+Maintainer: local
+Architecture: all
+Installed-Size: 20480
+Description: LuCI page to manage the built-in NFC tag (NT082C) of the Xiaomi AX3000T.

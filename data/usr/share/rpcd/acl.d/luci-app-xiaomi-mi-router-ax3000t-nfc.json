@@ -1,0 +1,14 @@
+{
+	"luci-app-xiaomi-mi-router-ax3000t-nfc": {
+		"description": "Grant access to NFC tag management",
+		"read": {
+			"uci": [ "nfc", "wireless" ],
+			"file": {
+				"/usr/sbin/nfc": [ "exec" ]
+			}
+		},
+		"write": {
+			"uci": [ "nfc" ]
+		}
+	}
+}

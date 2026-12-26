@@ -1,0 +1,611 @@
+#!/bin/sh
+# nfc: manage the built-in NFC tag of the Xiaomi Mi Router AX3000T (MTK).
+#
+# Hardware: Fudan FM11NT08x-class dual-interface NFC Forum Type 2 tag at
+# 0x57 on the SoC I2C bus (nt082c). Phones read it over RF; the router writes
+# it over I2C through i2c-tools' i2ctransfer, as stock firmware does.
+#
+# /etc/config/nfc sets the desired tag content:
+#   mode off     leave the tag alone (also when the config is missing)
+#   mode clear   keep the tag empty
+#   mode wifi    share an AP from /etc/config/wireless (option iface; "auto"
+#                or empty picks the first enabled broadcast AP on 5 GHz, else
+#                2.4 GHz)
+#   mode custom  share custom ssid / key / encryption from this config
+#   mode uri     write an NDEF URI record (option url)
+#   mode text    write an NDEF text record (option text)
+#
+# The I2C side is EEPROM-like: a 2-byte memory address then data, written one
+# 4-byte block per transfer; the chip NACKs while it programs a block. Only the
+# NDEF data area 0x0010-0x0377 (872 bytes, per the capability container) is
+# ever written, and only blocks that differ. UID, lock bytes, capability
+# container and chip data outside the area are never touched.
+
+. /lib/functions.sh
+
+ADDR=0x57
+AREA_START=16		# 0x0010
+AREA_END=888		# 0x0378, exclusive
+WSC_TYPE=application/vnd.wfa.wsc
+EMPTY="0x03 0x00 0xfe 0x00"	# an empty NDEF message, then the terminator
+
+die() {
+	echo "nfc: $*" >&2
+	logger -t nfc -p daemon.err "$*"
+	exit 1
+}
+
+log() {
+	logger -t nfc "$*"
+	echo "nfc: $*" >&2
+}
+
+# Locate the I2C bus carrying the nt082c NFC tag at 0x57.
+find_bus() {
+	local d bus
+
+	for d in /sys/bus/i2c/devices/*-0057; do
+		[ -r "$d/name" ] || continue
+		[ "$(cat "$d/name" 2>/dev/null)" = "nt082c" ] || continue
+		bus=${d##*/}
+		bus=${bus%%-*}
+		[ -c "/dev/i2c-$bus" ] || continue
+		BUS=$bus
+		return 0
+	done
+	return 1
+}
+
+# i2ctransfer wrapper. The chip NACKs while it programs a block, so retry a
+# failed transfer a few times with a short pause; any other error fails too.
+# Never echo the transfer arguments (write arguments contain the Wi-Fi key).
+xfer() {
+	local try=0 out rc
+
+	while :; do
+		out=$(i2ctransfer -y "$BUS" "$@" 2>&1) && break
+		rc=$?
+		try=$((try + 1))
+		if [ $try -lt 10 ]; then
+			[ $try -ge 3 ] && sleep 1
+			continue
+		fi
+		echo "nfc: i2ctransfer failed (bus $BUS, address $ADDR, status $rc)" >&2
+		logger -t nfc -p daemon.err "i2ctransfer failed (bus $BUS, address $ADDR, status $rc)"
+		return 1
+	done
+	[ -z "$out" ] || echo "$out"
+}
+
+# read_mem <offset> <length>: bytes as 0x.. words on one line in one transfer.
+# A read away from 0 that contains the header row is assumed to have dropped
+# the address and answered from 0; retry it.
+read_mem() {
+	local try=0 out
+
+	while :; do
+		out=$(xfer w2@$ADDR $(($1 >> 8)) $(($1 & 255)) r$2) || return 1
+		[ $1 = 0 ] || [ -z "$HDR" ] && break
+		case " $(echo $out) " in
+		*" $HDR "*) ;;
+		*) break ;;
+		esac
+		try=$((try + 1))
+		if [ $try = 10 ]; then
+			echo "nfc: reads at $1 keep returning address 0" >&2
+			logger -t nfc -p daemon.err "reads at $1 keep returning address 0"
+			return 1
+		fi
+		sleep 1
+	done
+	echo $out
+}
+
+write_block() {	# <offset> <4 bytes>
+	local off=$1
+
+	shift
+	[ $# = 4 ] && [ $((off % 4)) = 0 ] && [ $off -ge $AREA_START ] &&
+		[ $((off + 4)) -le $AREA_END ] ||
+		die "refusing to write at offset $off"
+	xfer w6@$ADDR $((off >> 8)) $((off & 255)) "$@"
+}
+
+# Find the tag and verify that it is the expected chip: UID0 0x1d is the
+# Shanghai Fudan Microelectronics manufacturer code, and E1 10 6D is an NDEF
+# capability container with the 872-byte data area.
+open_tag() {
+	command -v i2ctransfer >/dev/null || die "i2ctransfer (i2c-tools) is missing"
+	find_bus || die "no nt082c NFC tag found on I2C bus"
+	HDR=$(read_mem 0 16) || die "no answer from the tag at $ADDR on i2c-$BUS"
+	set -- $HDR
+	[ "$1 ${13} ${14} ${15}" = "0x1d 0xe1 0x10 0x6d" ] ||
+		die "unexpected tag header ($HDR), not touching it"
+}
+
+hex() {	# <string>: its bytes as 0x.. words
+	printf '%s' "$1" | hexdump -v -e '/1 "0x%02x "'
+}
+
+count() {
+	echo $#
+}
+
+word() {
+	printf '0x%02x 0x%02x' $(($1 >> 8)) $(($1 & 255))
+}
+
+attr() {	# <WSC attribute id> <value bytes...>
+	local id=$1
+
+	shift
+	echo "$(word $id) $(word $#) $*"
+}
+
+# wsc_tlv <ssid> <auth type> <encryption type> [<key>]: an NDEF message TLV
+# holding one WSC Credential record, then the terminator TLV.
+wsc_tlv() {
+	local cred rec
+
+	cred="$(attr 0x1026 0x01)"					# Network Index
+	cred="$cred $(attr 0x1045 $(hex "$1"))"				# SSID
+	cred="$cred $(attr 0x1003 $(word $2))"				# Authentication Type
+	cred="$cred $(attr 0x100f $(word $3))"				# Encryption Type
+	[ -n "$4" ] && cred="$cred $(attr 0x1027 $(hex "$4"))"		# Network Key
+	cred="$cred $(attr 0x1020 0xff 0xff 0xff 0xff 0xff 0xff)"	# MAC Address
+	cred=$(attr 0x100e $cred)					# Credential
+	rec="0xd2 $(printf '0x%02x 0x%02x' 23 $(count $cred)) $(hex $WSC_TYPE) $cred"
+	echo "0x03 $(printf '0x%02x' $(count $rec)) $rec 0xfe"
+}
+
+# "<auth type> <encryption type>" for an OpenWrt encryption value, or fail.
+wsc_security() {
+	local auth enc
+
+	case "$1" in
+	none) echo 0x0001 0x0001; return 0 ;;	# Open, None
+	psk2*|psk3*|sae*) auth=0x0020 ;;	# WPA2-Personal (WSC has no WPA3)
+	psk-mixed*) auth=0x0022 ;;		# WPA-Personal | WPA2-Personal
+	psk*) auth=0x0002 ;;			# WPA-Personal
+	*) return 1 ;;				# owe, wep, dpp, wpa* (enterprise)
+	esac
+	case "$1" in
+	*tkip+aes|*tkip+ccmp|*aes+tkip|*ccmp+tkip) enc=0x000c ;;	# AES | TKIP
+	*tkip) enc=0x0004 ;;						# TKIP
+	*) enc=0x0008 ;;						# AES
+	esac
+	echo $auth $enc
+}
+
+radio_band() {
+	local band hwmode
+
+	config_get band "$1" band
+	if [ -z "$band" ]; then
+		config_get hwmode "$1" hwmode
+		case "$hwmode" in
+		11a) band=5g ;;
+		11b|11g) band=2g ;;
+		esac
+	fi
+	echo "$band"
+}
+
+usable_ap() {
+	local mode disabled dev d
+
+	config_get mode "$1" mode
+	config_get_bool disabled "$1" disabled 0
+	[ "$mode" = ap ] && [ "$disabled" = 0 ] || return 1
+	config_get dev "$1" device
+	for d in $dev; do
+		config_get_bool disabled "$d" disabled 0
+		[ "$disabled" = 0 ] || continue
+		[ -z "$2" ] || [ "$(radio_band "$d")" = "$2" ] || continue
+		return 0
+	done
+	return 1
+}
+
+first_ap() {
+	local hidden
+
+	[ -z "$SHARE" ] || return 0
+	config_get_bool hidden "$1" hidden 0
+	[ "$hidden" = 0 ] && usable_ap "$1" "$2" && SHARE=$1
+}
+
+# wifi_tlv: record for the AP selected by iface, or auto-selected.
+wifi_tlv() {
+	local ssid enc key sec len
+
+	SHARE=
+	config_load wireless
+	if [ -n "$IFACE" ] && [ "$IFACE" != auto ]; then
+		usable_ap "$IFACE" && SHARE=$IFACE
+	else
+		config_foreach first_ap wifi-iface 5g
+		[ -n "$SHARE" ] || config_foreach first_ap wifi-iface 2g
+		[ -n "$SHARE" ] || config_foreach first_ap wifi-iface
+	fi
+	[ -n "$SHARE" ] || {
+		echo "没有可共享的无线网络（未找到已启用的 AP）"
+		return 1
+	}
+	config_get ssid "$SHARE" ssid
+	config_get enc "$SHARE" encryption none
+	config_get key "$SHARE" key
+	sec=$(wsc_security "$enc") || {
+		echo "无线网络 $SHARE 的加密方式 '$enc' 不支持写入 NFC 标签"
+		return 1
+	}
+	set -- $sec
+	len=$(printf '%s' "$ssid" | wc -c)
+	[ $len -ge 1 ] && [ $len -le 32 ] || {
+		echo "无线网络 $SHARE 的 SSID 长度需为 1-32 字节"
+		return 1
+	}
+	if [ $1 = 0x0001 ]; then
+		key=
+	else
+		len=$(printf '%s' "$key" | wc -c)
+		[ $len -ge 8 ] && [ $len -le 64 ] || {
+			echo "无线网络 $SHARE 的密码长度需为 8-64 位"
+			return 1
+		}
+	fi
+	wsc_tlv "$ssid" $1 $2 "$key"
+}
+
+# custom_tlv: record from UCI ssid / key / encryption.
+custom_tlv() {
+	local sec len
+
+	sec=$(wsc_security "$ENC") || {
+		echo "加密方式 '$ENC' 不支持写入 NFC 标签"
+		return 1
+	}
+	set -- $sec
+	len=$(printf '%s' "$SSID" | wc -c)
+	[ $len -ge 1 ] && [ $len -le 32 ] || {
+		echo "SSID 长度需为 1-32 字节"
+		return 1
+	}
+	if [ $1 = 0x0001 ]; then
+		KEY=
+	else
+		len=$(printf '%s' "$KEY" | wc -c)
+		[ $len -ge 8 ] && [ $len -le 64 ] || {
+			echo "Wi-Fi 密码长度需为 8-64 位"
+			return 1
+		}
+	fi
+	wsc_tlv "$SSID" $1 $2 "$KEY"
+}
+
+# uri_tlv: one NDEF well-known URI record (payload = prefix 0x00 + url).
+uri_tlv() {
+	local url len rec
+
+	url=$1
+	len=$(printf '%s' "$url" | wc -c)
+	[ $len -ge 1 ] && [ $len -le 240 ] || {
+		echo "网址长度需为 1-240 字节"
+		return 1
+	}
+	case "$url" in
+	*://*|mailto:*|tel:*) ;;
+	*) echo "网址需以 https:// 等协议开头"; return 1 ;;
+	esac
+	rec="0xd1 0x01 $(printf '0x%02x' $((len + 1))) 0x55 0x00 $(hex "$url")"
+	echo "0x03 $(printf '0x%02x' $(count $rec)) $rec 0xfe"
+}
+
+# text_tlv: one NDEF well-known Text record (UTF-8, language "zh").
+text_tlv() {
+	local t len rec
+
+	t=$1
+	len=$(printf '%s' "$t" | wc -c)
+	[ $len -ge 1 ] && [ $len -le 240 ] || {
+		echo "文本长度需为 1-240 字节"
+		return 1
+	}
+	rec="0xd1 0x01 $(printf '0x%02x' $((len + 3))) 0x54 0x02 0x7a 0x68 $(hex "$t")"
+	echo "0x03 $(printf '0x%02x' $(count $rec)) $rec 0xfe"
+}
+
+desired_tlv() {
+	case "$MODE" in
+	clear) echo "0x03 0x00 0xfe" ;;
+	wifi) wifi_tlv ;;
+	custom) custom_tlv ;;
+	uri) uri_tlv "$URL" ;;
+	text) text_tlv "$TEXT" ;;
+	*) return 1 ;;
+	esac
+}
+
+read_area() {
+	read_mem $AREA_START $((AREA_END - AREA_START)) || die "cannot read the tag"
+}
+
+# diff_blocks <want> <have>: "<offset> <4 bytes>" for every differing block.
+diff_blocks() {
+	printf '%s\n%s\n' "$1" "$2" | awk -v base=$AREA_START '
+		NR == 1 { nw = split($0, w) }
+		NR == 2 { nh = split($0, h) }
+		END {
+			for (i = 1; i <= nh; i += 4) {
+				line = ""; diff = 0
+				for (j = i; j < i + 4; j++) {
+					v = j <= nw ? w[j] : "0x00"
+					if (v != h[j])
+						diff = 1
+					line = line " " v
+				}
+				if (diff)
+					print base + i - 1 line
+			}
+		}'
+}
+
+# program <bytes...>: make the data area hold these bytes, then zeros. Only
+# differing blocks are written, and it is read back. While the rest changes,
+# the first block (TLV length) holds an empty message and gets its new value
+# last, so a phone reading mid-update sees an empty tag, never a mix.
+program() {
+	local want="$*" have blocks body head cur pass=0 n=0
+
+	[ $# -le $((AREA_END - AREA_START)) ] || die "record too large"
+	set -- $want 0x00 0x00 0x00
+	head="$1 $2 $3 $4"
+	while :; do
+		have=$(read_area) || exit 1
+		blocks=$(diff_blocks "$want" "$have")
+		[ -z "$blocks" ] && break
+		[ $pass -lt 3 ] || die "the tag does not keep what is written to it"
+		pass=$((pass + 1))
+		set -- $have
+		cur="$1 $2 $3 $4"
+		body=$(echo "$blocks" | grep -v "^$AREA_START ")
+		if [ -n "$body" ]; then
+			if [ "$cur" != "$EMPTY" ]; then
+				write_block $AREA_START $EMPTY || die "write failed"
+				cur=$EMPTY
+				n=$((n + 1))
+			fi
+			echo "$body" | while read -r off bytes; do
+				write_block $off $bytes || exit 1
+			done || die "write failed"
+			n=$((n + $(echo "$body" | wc -l)))
+		fi
+		if [ "$cur" != "$head" ]; then
+			write_block $AREA_START $head || die "write failed"
+			n=$((n + 1))
+		fi
+	done
+	[ $n = 0 ] || log "已写入 $n 个数据块"
+}
+
+update() {
+	local want rc
+
+	want=$(desired_tlv)
+	rc=$?
+	if [ $rc -ne 0 ]; then
+		log "$want；标签已清空"
+		want="0x03 0x00 0xfe"
+	fi
+	program $want
+}
+
+decode_area() {
+	echo "$1" | awk '
+		function val(t) {
+			if (t !~ /^0x[0-9a-f][0-9a-f]$/)
+				return -1
+			return (index(H, substr(t, 3, 1)) - 1) * 16 + index(H, substr(t, 4, 1)) - 1
+		}
+		function str(a, len,   s, k) {
+			s = ""
+			for (k = a; k < a + len; k++)
+				s = s sprintf("%c", val(b[k]))
+			return s
+		}
+		function leftover(a,   k, c) {
+			c = 0
+			for (k = a; k <= n; k++)
+				if (b[k] != "0x00")
+					c++
+			if (c)
+				print "备注: 消息后面有 " c " 个旧数据字节（写入时会清空）"
+		}
+		function malformed() {
+			print "内容: 数据格式无法识别"
+			exit
+		}
+		function name(v, t) {
+			return (v in t) ? t[v] : sprintf("0x%04x", v)
+		}
+		BEGIN {
+			H = "0123456789abcdef"
+			auth[1] = "开放网络"; auth[2] = "WPA-Personal"
+			auth[32] = "WPA2-Personal"; auth[34] = "WPA/WPA2-Personal"
+			enc[1] = "无加密"; enc[2] = "WEP"; enc[4] = "TKIP"
+			enc[8] = "AES"; enc[12] = "AES/TKIP"
+		}
+		{
+			n = split($0, b)
+			i = 1
+			while (i <= n && b[i] == "0x00")
+				i++
+			if (i > n || b[i] == "0xfe") {
+				print "内容: 空"
+				leftover(i + 1)
+				exit
+			}
+			if (b[i] != "0x03" || b[i + 1] == "0xff") {
+				print "内容: 没有 NDEF 消息"
+				exit
+			}
+			len = val(b[i + 1])
+			end = i + 2 + len
+			if (len < 0 || end > n)
+				malformed()
+			if (len == 0) {
+				print "内容: 空"
+				leftover(end + 1)
+				exit
+			}
+			r = i + 2
+			hdr = val(b[r])
+			tl = val(b[r + 1])
+			if (hdr < 0 || tl < 0)
+				malformed()
+			if (int(hdr / 16) % 2) {
+				pl = val(b[r + 2])
+				p = r + 3 + tl
+			} else {
+				pl = ((val(b[r + 2]) * 256 + val(b[r + 3])) * 256 + val(b[r + 4])) * 256 + val(b[r + 5])
+				p = r + 6 + tl
+			}
+			if (pl < 0 || p + pl > end)
+				malformed()
+			type = str(p - tl, tl)
+			if (type == "application/vnd.wfa.wsc") {
+				pend = p + pl
+				ssid = ""; a = 0; e = 0; keylen = 0
+				while (p + 4 <= pend) {
+					id = val(b[p]) * 256 + val(b[p + 1])
+					l = val(b[p + 2]) * 256 + val(b[p + 3])
+					v = p + 4
+					if (id < 0 || l < 0 || v + l > pend)
+						malformed()
+					if (id == 4110) {
+						p = v
+						pend = v + l
+						continue
+					}
+					if (id == 4165)
+						ssid = str(v, l)
+					else if (id == 4099)
+						a = val(b[v]) * 256 + val(b[v + 1])
+					else if (id == 4111)
+						e = val(b[v]) * 256 + val(b[v + 1])
+					else if (id == 4135)
+						keylen = l
+					p = v + l
+				}
+				print "内容: Wi-Fi 网络 \"" ssid "\""
+				print "安全: " name(a, auth) " / " name(e, enc) "，密码 " (keylen ? keylen " 位" : "无")
+				leftover(end + 1)
+			} else if (type == "U") {
+				url = ""
+				for (k = p + 1; k < p + pl; k++)
+					url = url sprintf("%c", val(b[k]))
+				print "内容: 网址 " url
+				leftover(end + 1)
+			} else if (type == "T") {
+				lang = val(b[p])
+				txt = str(p + 1 + lang, pl - 1 - lang)
+				print "内容: 文本 \"" txt "\""
+				leftover(end + 1)
+			} else {
+				print "内容: NDEF 记录（类型 " type "）"
+				leftover(end + 1)
+			}
+		}'
+}
+
+status() {
+	local area want uid
+
+	area=$(read_area) || exit 1
+	set -- $HDR
+	uid=$(echo "$1$2$3$5$6$7$8" | sed 's/0x//g')
+	echo "标签: UID $uid（i2c-$BUS，地址 $ADDR）"
+	decode_area "$area"
+	case "$MODE" in
+	off)
+		echo "模式: 关闭（不修改标签）"
+		;;
+	clear|wifi|custom|uri|text)
+		want=$(desired_tlv)
+		if [ $? -eq 0 ] && [ -n "$want" ]; then
+			if [ -z "$(diff_blocks "$want" "$area")" ]; then
+				echo "配置: 已开启，标签内容与配置一致"
+			else
+				echo "配置: 已开启，标签内容与配置不一致（保存并应用后会自动写入）"
+			fi
+		else
+			echo "配置: 配置无效（$want）"
+		fi
+		;;
+	*)
+		echo "配置: 未知模式 '$MODE'"
+		;;
+	esac
+}
+
+dump() {
+	local mem
+
+	mem=$(read_mem 0 1024) || die "cannot read the tag"
+	echo $mem | sed 's/0x//g' | tr ' ' '\n' |
+		awk '{ row = row " " $0 } NR % 16 == 0 { printf "%04x:%s\n", NR - 16, row; row = "" }'
+}
+
+usage() {
+	cat <<EOF
+usage: nfc <command>
+  status   show what the tag holds and whether it matches /etc/config/nfc
+  update   apply /etc/config/nfc (mode off, clear, wifi, custom, uri, text)
+  clear    empty the tag now, whatever the mode
+  dump     hex dump of the tag memory, 0x000-0x3ff
+EOF
+	exit 1
+}
+
+case "$1" in
+status|update|clear|dump) ;;
+*) usage ;;
+esac
+
+# One run at a time.
+exec 9>/var/lock/nfc.lock
+try=0
+until flock -n 9; do
+	try=$((try + 1))
+	[ $try -lt 120 ] || die "another nfc run has held the lock for 2 minutes"
+	sleep 1
+done
+
+# Read the config under the lock, so a run that waited applies the newest.
+MODE=off
+IFACE=
+SSID=
+KEY=
+ENC=psk2
+URL=
+TEXT=
+if [ -e "${UCI_CONFIG_DIR:-/etc/config}/nfc" ]; then
+	config_load nfc
+	config_get MODE main mode off
+	config_get IFACE main iface
+	config_get SSID main ssid
+	config_get KEY main key
+	config_get ENC main encryption psk2
+	config_get URL main url
+	config_get TEXT main text
+fi
+[ "$1" = update ] && [ "$MODE" = off ] && exit 0
+
+open_tag
+
+case "$1" in
+status) status ;;
+update) update ;;
+clear) program 0x03 0x00 0xfe ;;
+dump) dump ;;
+esac

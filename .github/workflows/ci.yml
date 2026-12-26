@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Syntax checks
+        run: |
+          set -e
+          node --check data/www/luci-static/resources/view/nfc.js
+          dash -n data/usr/sbin/nfc
+          dash -n data/etc/init.d/nfc
+          dash -n data/etc/uci-defaults/luci-app-xiaomi-mi-router-ax3000t-nfc
+          python -m py_compile build_ipk.py
+          python -c "import json; [json.load(open(p, encoding='utf-8')) for p in ['data/usr/share/luci/menu.d/luci-app-xiaomi-mi-router-ax3000t-nfc.json', 'data/usr/share/rpcd/acl.d/luci-app-xiaomi-mi-router-ax3000t-nfc.json']]; print('json ok')"
+
+      - name: Build IPK
+        run: python build_ipk.py
+
+      - name: Upload IPK artifact
+        if: github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/')
+        uses: actions/upload-artifact@v4
+        with:
+          name: luci-app-xiaomi-mi-router-ax3000t-nfc-ipk
+          path: dist/*.ipk
+          if-no-files-found: error
+
+      - name: Check tag matches package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -e
+          VERSION=$(sed -n 's/^Version: *//p' control/control)
+          BASE=${VERSION%-*}
+          TAG=${GITHUB_REF_NAME#v}
+          echo "package=$VERSION tag=$GITHUB_REF_NAME"
+          [ "$BASE" = "$TAG" ] || { echo "tag $GITHUB_REF_NAME does not match package version $VERSION"; exit 1; }
+
+      - name: Extract release notes from CHANGELOGS.md
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -e
+          TAG=${GITHUB_REF_NAME#v}
+          NOTES=$(mktemp)
+          awk -v ver="$TAG" '
+            /^## / {
+              if (found) exit
+              if ($0 ~ "^##[[:space:]]+\\[?v?" ver "([^0-9.]|$)") found=1
+            }
+            found { print }
+          ' CHANGELOGS.md > "$NOTES"
+          if [ ! -s "$NOTES" ]; then
+            echo "CHANGELOGS.md has no section for version $TAG"
+            exit 1
+          fi
+          cp "$NOTES" release-notes.md
+          cat release-notes.md
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file release-notes.md
+            gh release upload "$GITHUB_REF_NAME" dist/*.ipk --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/*.ipk \
+              --title "$GITHUB_REF_NAME" \
+              --notes-file release-notes.md \
+              --verify-tag
+          fi
